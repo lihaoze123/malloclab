@@ -1,0 +1,25 @@
+# Build artifacts
+*.o
+*.a
+*.so
+*.d
+/mdriver
+
+# Debug and profiling output
+core
+core.*
+*.gcda
+*.gcno
+*.gcov
+gmon.out
+
+# Editor and OS files
+*~
+*.swp
+*.swo
+.vscode/
+.idea/
+.DS_Store
+
+# Local Jujutsu repository metadata
+.jj/
