@@ -86,6 +86,16 @@ team_t team = {
 #define GET_SIZE(p) (GET(p) & ~0x7)
 #define GET_ALLOC(p) (GET(p) & 0x1)
 
+/* Set the size and allocated fields from address p */
+#define SET_SIZE(p, size)                                                      \
+  do {                                                                         \
+    PUT(p, PACK(size, GET_ALLOC(p)));                                          \
+  } while (0)
+#define SET_ALLOC(p, alloc)                                                    \
+  do {                                                                         \
+    PUT(p, PACK(GET_SIZE(p), alloc));                                          \
+  } while (0)
+
 /* Given block ptr bp, compute size and allocated bit of the block  */
 #define GET_BLK_SIZE(bp) (GET_SIZE(HDRP(bp)))
 #define GET_BLK_ALLOC(bp) (GET_ALLOC(HDRP(bp)))
@@ -256,10 +266,8 @@ void *mm_malloc(size_t size) {
  * mm_free - Freeing a block does nothing.
  */
 void mm_free(void *ptr) {
-  size_t size = GET_SIZE(HDRP(ptr));
-
-  PUT(HDRP(ptr), PACK(size, 0));
-  PUT(FTRP(ptr), PACK(size, 0));
+  SET_ALLOC(HDRP(ptr), 0);
+  SET_ALLOC(FTRP(ptr), 0);
   coalesce(ptr);
 }
 
