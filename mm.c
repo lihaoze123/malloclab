@@ -10,6 +10,8 @@
  * comment that gives a high level description of your solution.
  */
 #include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,46 +58,233 @@ team_t team = {
 
 #define SIZE_T_SIZE (ALIGN(sizeof(size_t)))
 
+#define WSIZE 4
+#define DSIZE 8
+#define CHUNKSIZE (1 << 12)
+
+#define MAX(x, y)                                                              \
+  ({                                                                           \
+    typeof(x) _x = (x);                                                        \
+    typeof(y) _y = (y);                                                        \
+    _x > _y ? _x : _y;                                                         \
+  })
+#define MIN(x, y)                                                              \
+  ({                                                                           \
+    typeof(x) _x = (x);                                                        \
+    typeof(y) _y = (y);                                                        \
+    _x < _y ? _x : _y;                                                         \
+  })
+
+/* Pack a size and allocated bit into a word */
+#define PACK(size, alloc) ((size) | (alloc))
+
+/* Read and write a word at address p */
+#define GET(p) (*(uint32_t *)(p))
+#define PUT(p, val) (*(uint32_t *)(p)) = (val)
+
+/* Read the size and allocated fields from address p */
+#define GET_SIZE(p) (GET(p) & ~0x7)
+#define GET_ALLOC(p) (GET(p) & 0x1)
+
+/* Given block ptr bp, compute size and allocated bit of the block  */
+#define GET_BLK_SIZE(bp) (GET_SIZE(HDRP(bp)))
+#define GET_BLK_ALLOC(bp) (GET_ALLOC(HDRP(bp)))
+
+/* Given block ptr bp, compute address of its header and footer  */
+#define HDRP(bp) ((char *)(bp) - WSIZE)
+#define FTRP(bp) ((char *)(bp) + GET_SIZE(HDRP(bp)) - DSIZE)
+
+/* Given block ptr bp, compute address of its next and previous blocks  */
+#define NEXT_BLKP(bp) ((char *)(bp) + GET_SIZE(((char *)(bp) - WSIZE)))
+#define PREV_BLKP(bp) ((char *)(bp) - GET_SIZE(((char *)(bp) - DSIZE)))
+
+/*
+ * Given block ptr bp, compute the size of its next and previous blocks
+ */
+#define NEXT_SIZE(bp) (GET_SIZE(HDRP(NEXT_BLKP(bp))))
+#define PREV_SIZE(bp) (GET_SIZE(FTRP(PREV_BLKP(bp))))
+
+/*
+ * Given block ptr bp, compute the allocated bit of its next and previous blocks
+ */
+#define NEXT_ALLOC(bp) (GET_ALLOC(HDRP(NEXT_BLKP(bp))))
+#define PREV_ALLOC(bp) (GET_ALLOC(FTRP(PREV_BLKP(bp))))
+
+static char *heap_listp;
+
+/*
+ * coalesce - Merge bp with any adjacent free blocks.
+ */
+static void *coalesce(void *bp) {
+  size_t prev_alloc = PREV_ALLOC(bp);
+  size_t next_alloc = NEXT_ALLOC(bp);
+  size_t size = GET_BLK_SIZE(bp);
+
+  if (prev_alloc && next_alloc) { /* Case 1 */
+    return bp;
+  } else if (prev_alloc && !next_alloc) { /* Case 2 */
+    size += NEXT_SIZE(bp);
+    PUT(HDRP(bp), PACK(size, 0));
+    PUT(FTRP(bp), PACK(size, 0));
+  } else if (!prev_alloc && next_alloc) { /* Case 3 */
+    size += PREV_SIZE(bp);
+    PUT(HDRP(PREV_BLKP(bp)), PACK(size, 0));
+    PUT(FTRP(bp), PACK(size, 0));
+    bp = PREV_BLKP(bp);
+  } else { /* Case 4 */
+    size += NEXT_SIZE(bp) + PREV_SIZE(bp);
+    PUT(HDRP(PREV_BLKP(bp)), PACK(size, 0));
+    PUT(FTRP(NEXT_BLKP(bp)), PACK(size, 0));
+    bp = PREV_BLKP(bp);
+  }
+
+  return bp;
+}
+
+/*
+ * extend_heap - extend the heap by words
+ */
+static void *extend_heap(size_t words) {
+  char *bp;
+  size_t size;
+
+  /* Allocate even number of words */
+  size = (words % 2) ? (words + 1) * WSIZE : words * WSIZE;
+  if ((long)(bp = mem_sbrk(size)) == -1)
+    return NULL;
+
+  /* Initialize free block header/footer and the epilogue header */
+  PUT(HDRP(bp), PACK(size, 0));         /* header */
+  PUT(FTRP(bp), PACK(size, 0));         /* footer */
+  PUT(HDRP(NEXT_BLKP(bp)), PACK(0, 1)); /* new epilogue header */
+
+  /* Coalesce if the previous block was free */
+  return coalesce(bp);
+}
+
+/*
+ * find_fit - find a block that fits the adjusted bloack size
+ */
+static void *find_fit(size_t asize) {
+  char *bp = NEXT_BLKP(heap_listp);
+
+  /* first fit */
+  while (GET_BLK_ALLOC(bp) == 1 || GET_BLK_SIZE(bp) < asize) {
+    if (GET_BLK_SIZE(bp) == 0) { /* Reached the epilogue block */
+      break;
+    }
+    bp = NEXT_BLKP(bp);
+  }
+
+  if (GET_BLK_ALLOC(bp) == 0 && GET_BLK_SIZE(bp) >= asize)
+    return bp;
+  else
+    return NULL;
+}
+
+/*
+ * place - place the req block to the start of the free block
+ */
+static void place(void *bp, size_t asize) {
+  size_t size = GET_BLK_SIZE(bp);
+  assert(size >= asize);
+
+  /* Set block header/footer */
+  PUT(HDRP(bp), PACK(asize, 1)); /* header */
+  PUT(FTRP(bp), PACK(asize, 1)); /* footer */
+
+  if (size > asize) { /* Need to do the splitting */
+    /* Set the following header/footer of the new free block */
+    PUT(HDRP(NEXT_BLKP(bp)), PACK(size - asize, 0)); /* new free block header */
+    PUT(FTRP(NEXT_BLKP(bp)), PACK(size - asize, 0)); /* new free block footer */
+  }
+}
+
 /*
  * mm_init - initialize the malloc package.
  */
-int mm_init(void) { return 0; }
+int mm_init(void) {
+  if ((heap_listp = mem_sbrk(4 * WSIZE)) == (void *)-1)
+    return -1;
+  PUT(heap_listp, 0);                            /* Alignment padding */
+  PUT(heap_listp + (1 * WSIZE), PACK(DSIZE, 1)); /* Prologue header */
+  PUT(heap_listp + (2 * WSIZE), PACK(DSIZE, 1)); /* Prologue footer */
+  PUT(heap_listp + (3 * WSIZE), PACK(0, 1));     /* Epilogue header */
+  heap_listp += 2 * WSIZE;
+
+  /* Extend the empty heap with a free block of CHUNKSIZE bytes */
+  if (extend_heap(CHUNKSIZE / WSIZE) == NULL)
+    return -1;
+  return 0;
+}
 
 /*
  * mm_malloc - Allocate a block by incrementing the brk pointer.
  *     Always allocate a block whose size is a multiple of the alignment.
  */
 void *mm_malloc(size_t size) {
-  int newsize = ALIGN(size + SIZE_T_SIZE);
-  void *p = mem_sbrk(newsize);
-  if (p == (void *)-1)
+  size_t asize;      /* Adjusted block size */
+  size_t extendsize; /* Amount to extend heap if no fit */
+  char *bp;
+
+  /* Ignore spurious requests */
+  if (size == 0)
     return NULL;
-  else {
-    *(size_t *)p = size;
-    return (void *)((char *)p + SIZE_T_SIZE);
+
+  /* Adjust block size to include overhead and alignment reqs */
+  if (size <= DSIZE)
+    asize = 2 * DSIZE;
+  else
+    asize = DSIZE * ((size + (DSIZE) + (DSIZE - 1)) / DSIZE);
+
+  /* Search the free list for a fit */
+  if ((bp = find_fit(asize)) != NULL) {
+    place(bp, asize);
+    return bp;
   }
+
+  /* No fit found, get more memory */
+  extendsize = MAX(asize, CHUNKSIZE);
+  if ((bp = extend_heap(extendsize / WSIZE)) == NULL)
+    return NULL;
+  place(bp, asize);
+
+  return bp;
 }
 
 /*
  * mm_free - Freeing a block does nothing.
  */
-void mm_free(void *ptr) {}
+void mm_free(void *ptr) {
+  size_t size = GET_SIZE(HDRP(ptr));
+
+  PUT(HDRP(ptr), PACK(size, 0));
+  PUT(FTRP(ptr), PACK(size, 0));
+  coalesce(ptr);
+}
 
 /*
- * mm_realloc - Implemented simply in terms of mm_malloc and mm_free
+ * mm_realloc - Resize a block by allocating a new block, copying the old
+ * payload, and freeing the old block.
  */
 void *mm_realloc(void *ptr, size_t size) {
-  void *oldptr = ptr;
   void *newptr;
-  size_t copySize;
+  size_t copy_size;
+
+  if (ptr == NULL)
+    return mm_malloc(size);
+
+  if (size == 0) {
+    mm_free(ptr);
+    return NULL;
+  }
 
   newptr = mm_malloc(size);
   if (newptr == NULL)
     return NULL;
-  copySize = *(size_t *)((char *)oldptr - SIZE_T_SIZE);
-  if (size < copySize)
-    copySize = size;
-  memcpy(newptr, oldptr, copySize);
-  mm_free(oldptr);
+
+  copy_size = MIN(size, GET_BLK_SIZE(ptr) - DSIZE);
+  memcpy(newptr, ptr, copy_size);
+  mm_free(ptr);
   return newptr;
 }
