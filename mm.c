@@ -18,6 +18,20 @@
 #include "memlib.h"
 #include "mm.h"
 
+#ifdef ENABLE_LOGGING
+#include "log.h"
+#ifndef LOG_LEVEL
+#define LOG_LEVEL LOG_DEBUG
+#endif
+#else
+/* Keep the submitted mm.c self-contained when the vendored logger is absent. */
+#define log_error(...) ((void)0)
+#define log_warn(...) ((void)0)
+#define log_info(...) ((void)0)
+#define log_debug(...) ((void)0)
+#define log_trace(...) ((void)0)
+#endif
+
 /*********************************************************
  * NOTE TO STUDENTS: Before you do anything else, please
  * provide your team information in the following struct.

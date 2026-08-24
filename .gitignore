@@ -4,6 +4,7 @@
 *.so
 *.d
 /mdriver
+/mdriver-debug
 
 # Debug and profiling output
 core

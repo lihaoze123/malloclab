@@ -50,3 +50,21 @@ To get a list of the driver flags:
 
 	unix> mdriver -h
 
+***********************
+Debugging the allocator
+***********************
+
+Build a separate debug binary with allocator logging enabled:
+
+	unix> make debug
+	unix> ./mdriver-debug -a -f short1-bal.rep
+
+Logs are written to stderr. The default debug level reports allocator API
+calls and important internal decisions. Logging is provided by the vendored
+rxi/log.c library. For per-block first-fit scanning, enable TRACE:
+
+	unix> make debug LOG_LEVEL=LOG_TRACE
+
+Available levels are ERROR, WARN, INFO, DEBUG, and TRACE. A normal `make`
+build disables logging at compile time and remains suitable for performance
+measurement and hand-in.
