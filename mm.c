@@ -10,6 +10,7 @@
  * comment that gives a high level description of your solution.
  */
 #include <assert.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -61,6 +62,7 @@ team_t team = {
 #define WSIZE 4
 #define DSIZE 8
 #define CHUNKSIZE (1 << 12)
+#define MIN_BLOCK_SIZE ALIGN(DSIZE + 2 * sizeof(void *))
 
 #define MAX(x, y)                                                              \
   ({                                                                           \
@@ -104,15 +106,13 @@ team_t team = {
 #define HDRP(bp) ((char *)(bp) - WSIZE)
 #define FTRP(bp) ((char *)(bp) + GET_SIZE(HDRP(bp)) - DSIZE)
 
+/* The payload of each free block stores its next and previous list links. */
+#define NEXT_FREEP(bp) (*(void **)(bp))
+#define PREV_FREEP(bp) (*(void **)((char *)(bp) + sizeof(void *)))
+
 /* Given block ptr bp, compute address of its next and previous blocks  */
 #define NEXT_BLKP(bp) ((char *)(bp) + GET_SIZE(((char *)(bp) - WSIZE)))
 #define PREV_BLKP(bp) ((char *)(bp) - GET_SIZE(((char *)(bp) - DSIZE)))
-
-/*
- * Given block ptr bp, compute the size of its next and previous blocks
- */
-#define NEXT_SIZE(bp) (GET_SIZE(HDRP(NEXT_BLKP(bp))))
-#define PREV_SIZE(bp) (GET_SIZE(FTRP(PREV_BLKP(bp))))
 
 /*
  * Given block ptr bp, compute the allocated bit of its next and previous blocks
@@ -121,6 +121,38 @@ team_t team = {
 #define PREV_ALLOC(bp) (GET_ALLOC(FTRP(PREV_BLKP(bp))))
 
 static char *heap_listp;
+static char *free_listp;
+
+/* Insert bp at the front of the NULL-terminated explicit free list. */
+static void insert_free_block(void *bp) {
+  assert(!GET_BLK_ALLOC(bp));
+  assert(GET_BLK_SIZE(bp) >= MIN_BLOCK_SIZE);
+
+  PREV_FREEP(bp) = NULL;
+  NEXT_FREEP(bp) = free_listp;
+  if (free_listp != NULL)
+    PREV_FREEP(free_listp) = bp;
+  free_listp = bp;
+}
+
+/* Remove bp from the explicit free list. */
+static void remove_free_block(void *bp) {
+  void *prev;
+  void *next;
+
+  assert(!GET_BLK_ALLOC(bp));
+  assert(GET_BLK_SIZE(bp) >= MIN_BLOCK_SIZE);
+  prev = PREV_FREEP(bp);
+  next = NEXT_FREEP(bp);
+
+  if (prev != NULL)
+    NEXT_FREEP(prev) = next;
+  else
+    free_listp = next;
+
+  if (next != NULL)
+    PREV_FREEP(next) = prev;
+}
 
 /*
  * coalesce - Merge bp with any adjacent free blocks.
@@ -129,25 +161,23 @@ static void *coalesce(void *bp) {
   size_t prev_alloc = PREV_ALLOC(bp);
   size_t next_alloc = NEXT_ALLOC(bp);
   size_t size = GET_BLK_SIZE(bp);
+  void *prev_bp = PREV_BLKP(bp);
+  void *next_bp = NEXT_BLKP(bp);
 
-  if (prev_alloc && next_alloc) { /* Case 1 */
-    return bp;
-  } else if (prev_alloc && !next_alloc) { /* Case 2 */
-    size += NEXT_SIZE(bp);
-    PUT(HDRP(bp), PACK(size, 0));
-    PUT(FTRP(bp), PACK(size, 0));
-  } else if (!prev_alloc && next_alloc) { /* Case 3 */
-    size += PREV_SIZE(bp);
-    PUT(HDRP(PREV_BLKP(bp)), PACK(size, 0));
-    PUT(FTRP(bp), PACK(size, 0));
-    bp = PREV_BLKP(bp);
-  } else { /* Case 4 */
-    size += NEXT_SIZE(bp) + PREV_SIZE(bp);
-    PUT(HDRP(PREV_BLKP(bp)), PACK(size, 0));
-    PUT(FTRP(NEXT_BLKP(bp)), PACK(size, 0));
-    bp = PREV_BLKP(bp);
+  if (!prev_alloc) {
+    remove_free_block(prev_bp);
+    size += GET_BLK_SIZE(prev_bp);
+    bp = prev_bp;
   }
 
+  if (!next_alloc) {
+    remove_free_block(next_bp);
+    size += GET_BLK_SIZE(next_bp);
+  }
+
+  PUT(HDRP(bp), PACK(size, 0));
+  PUT(FTRP(bp), PACK(size, 0));
+  insert_free_block(bp);
   return bp;
 }
 
@@ -176,20 +206,14 @@ static void *extend_heap(size_t words) {
  * find_fit - find a block that fits the adjusted bloack size
  */
 static void *find_fit(size_t asize) {
-  char *bp = NEXT_BLKP(heap_listp);
+  char *bp;
 
   /* first fit */
-  while (GET_BLK_ALLOC(bp) == 1 || GET_BLK_SIZE(bp) < asize) {
-    if (GET_BLK_SIZE(bp) == 0) { /* Reached the epilogue block */
-      break;
-    }
-    bp = NEXT_BLKP(bp);
-  }
+  for (bp = free_listp; bp != NULL; bp = NEXT_FREEP(bp))
+    if (GET_BLK_SIZE(bp) >= asize)
+      return bp;
 
-  if (GET_BLK_ALLOC(bp) == 0 && GET_BLK_SIZE(bp) >= asize)
-    return bp;
-  else
-    return NULL;
+  return NULL;
 }
 
 /*
@@ -199,14 +223,20 @@ static void place(void *bp, size_t asize) {
   size_t size = GET_BLK_SIZE(bp);
   assert(size >= asize);
 
-  /* Set block header/footer */
-  PUT(HDRP(bp), PACK(asize, 1)); /* header */
-  PUT(FTRP(bp), PACK(asize, 1)); /* footer */
+  remove_free_block(bp);
 
-  if (size > asize) { /* Need to do the splitting */
+  if (size - asize >= MIN_BLOCK_SIZE) { /* Split off a usable free block. */
+    PUT(HDRP(bp), PACK(asize, 1));
+    PUT(FTRP(bp), PACK(asize, 1));
+
     /* Set the following header/footer of the new free block */
     PUT(HDRP(NEXT_BLKP(bp)), PACK(size - asize, 0)); /* new free block header */
     PUT(FTRP(NEXT_BLKP(bp)), PACK(size - asize, 0)); /* new free block footer */
+    insert_free_block(NEXT_BLKP(bp));
+  } else {
+    /* Avoid leaving an unusable splinter between physical blocks. */
+    PUT(HDRP(bp), PACK(size, 1));
+    PUT(FTRP(bp), PACK(size, 1));
   }
 }
 
@@ -221,6 +251,7 @@ int mm_init(void) {
   PUT(heap_listp + (2 * WSIZE), PACK(DSIZE, 1)); /* Prologue footer */
   PUT(heap_listp + (3 * WSIZE), PACK(0, 1));     /* Epilogue header */
   heap_listp += 2 * WSIZE;
+  free_listp = NULL;
 
   /* Extend the empty heap with a free block of CHUNKSIZE bytes */
   if (extend_heap(CHUNKSIZE / WSIZE) == NULL)
@@ -242,10 +273,8 @@ void *mm_malloc(size_t size) {
     return NULL;
 
   /* Adjust block size to include overhead and alignment reqs */
-  if (size <= DSIZE)
-    asize = 2 * DSIZE;
-  else
-    asize = DSIZE * ((size + (DSIZE) + (DSIZE - 1)) / DSIZE);
+  asize = ALIGN(size + DSIZE);
+  asize = MAX(asize, MIN_BLOCK_SIZE);
 
   /* Search the free list for a fit */
   if ((bp = find_fit(asize)) != NULL) {
