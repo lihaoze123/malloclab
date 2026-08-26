@@ -248,13 +248,25 @@ static void *extend_heap(size_t words) {
  * find_fit - find a block that fits the adjusted bloack size
  */
 static void *find_fit(size_t asize) {
-  char *bp;
+  for (size_t i = free_list_index(asize); i < FREE_LIST_NUM; i++) {
+    void *best = NULL;
+    size_t best_size = SIZE_MAX;
 
-  /* first fit */
-  for (size_t i = free_list_index(asize); i < FREE_LIST_NUM; i++)
-    for (bp = free_lists[i]; bp != NULL; bp = NEXT_FREEP(bp))
-      if (GET_BLK_SIZE(bp) >= asize)
-        return bp;
+    for (void *bp = free_lists[i]; bp != NULL; bp = NEXT_FREEP(bp)) {
+      size_t block_size = GET_BLK_SIZE(bp);
+
+      if (block_size >= asize && block_size < best_size) {
+        best = bp;
+        best_size = block_size;
+
+        if (block_size == asize)
+          return bp;
+      }
+    }
+
+    if (best != NULL)
+      return best;
+  }
 
   return NULL;
 }
