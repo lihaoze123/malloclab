@@ -121,22 +121,64 @@ team_t team = {
 #define PREV_ALLOC(bp) (GET_ALLOC(FTRP(PREV_BLKP(bp))))
 
 static char *heap_listp;
-static char *free_listp;
+
+/* free list */
+#define FREE_LIST_NUM 64
+static char **free_lists;
+
+/* Computes floor(log2(x)) */
+static size_t lg2(uint64_t x) {
+  size_t h0, h1, h2, h4, h8, h16;
+  h16 = !!(x >> 16) << 4;
+  x >>= h16;
+  h8 = !!(x >> 8) << 3;
+  x >>= h8;
+  h4 = !!(x >> 4) << 2;
+  x >>= h4;
+  h2 = !!(x >> 2) << 1;
+  x >>= h2;
+  h1 = !!(x >> 1);
+  x >>= h1;
+  h0 = x;
+  return h0 + h1 + h2 + h4 + h8 + h16;
+}
+
+/* Compute index of free list */
+static size_t free_list_index(size_t size) {
+  size_t index = lg2(size);
+
+  /* 24~31 -> 0, 32~63 -> 1, ... */
+  if (index <= 4)
+    return 0;
+
+  index -= 4;
+  if (index >= FREE_LIST_NUM)
+    index = FREE_LIST_NUM - 1;
+
+  return index;
+}
 
 /* Insert bp at the front of the NULL-terminated explicit free list. */
 static void insert_free_block(void *bp) {
+  size_t index = free_list_index(GET_BLK_SIZE(bp));
+  void *free_listp = free_lists[index];
+
   assert(!GET_BLK_ALLOC(bp));
   assert(GET_BLK_SIZE(bp) >= MIN_BLOCK_SIZE);
 
   PREV_FREEP(bp) = NULL;
   NEXT_FREEP(bp) = free_listp;
+
   if (free_listp != NULL)
     PREV_FREEP(free_listp) = bp;
-  free_listp = bp;
+
+  free_lists[index] = bp;
 }
 
 /* Remove bp from the explicit free list. */
 static void remove_free_block(void *bp) {
+  size_t index = free_list_index(GET_BLK_SIZE(bp));
+
   void *prev;
   void *next;
 
@@ -148,7 +190,7 @@ static void remove_free_block(void *bp) {
   if (prev != NULL)
     NEXT_FREEP(prev) = next;
   else
-    free_listp = next;
+    free_lists[index] = next;
 
   if (next != NULL)
     PREV_FREEP(next) = prev;
@@ -209,9 +251,10 @@ static void *find_fit(size_t asize) {
   char *bp;
 
   /* first fit */
-  for (bp = free_listp; bp != NULL; bp = NEXT_FREEP(bp))
-    if (GET_BLK_SIZE(bp) >= asize)
-      return bp;
+  for (size_t i = free_list_index(asize); i < FREE_LIST_NUM; i++)
+    for (bp = free_lists[i]; bp != NULL; bp = NEXT_FREEP(bp))
+      if (GET_BLK_SIZE(bp) >= asize)
+        return bp;
 
   return NULL;
 }
@@ -244,6 +287,13 @@ static void place(void *bp, size_t asize) {
  * mm_init - initialize the malloc package.
  */
 int mm_init(void) {
+  if ((free_lists = mem_sbrk(FREE_LIST_NUM * DSIZE)) == (void *)-1) {
+    return -1;
+  }
+  for (int i = 0; i < FREE_LIST_NUM; i++) {
+    free_lists[i] = NULL;
+  }
+
   if ((heap_listp = mem_sbrk(4 * WSIZE)) == (void *)-1)
     return -1;
   PUT(heap_listp, 0);                            /* Alignment padding */
@@ -251,7 +301,6 @@ int mm_init(void) {
   PUT(heap_listp + (2 * WSIZE), PACK(DSIZE, 1)); /* Prologue footer */
   PUT(heap_listp + (3 * WSIZE), PACK(0, 1));     /* Epilogue header */
   heap_listp += 2 * WSIZE;
-  free_listp = NULL;
 
   /* Extend the empty heap with a free block of CHUNKSIZE bytes */
   if (extend_heap(CHUNKSIZE / WSIZE) == NULL)
