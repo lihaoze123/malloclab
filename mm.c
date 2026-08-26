@@ -354,6 +354,25 @@ void mm_free(void *ptr) {
  * payload, and freeing the old block.
  */
 void *mm_realloc(void *ptr, size_t size) {
+  size_t asize = MAX(ALIGN(size + DSIZE), MIN_BLOCK_SIZE);
+  size_t oldsize = GET_BLK_SIZE(ptr);
+
+  void *next_bp = NEXT_BLKP(ptr);
+  if (asize <= oldsize) {
+    return ptr;
+  }
+
+  if (!GET_BLK_ALLOC(next_bp) && oldsize + GET_BLK_SIZE(next_bp) >= asize) {
+    size_t total = oldsize + GET_BLK_SIZE(next_bp);
+
+    remove_free_block(next_bp);
+
+    PUT(HDRP(ptr), PACK(total, 1));
+    PUT(FTRP(ptr), PACK(total, 1));
+
+    return ptr;
+  }
+
   void *newptr;
   size_t copy_size;
 
